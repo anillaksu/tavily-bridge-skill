@@ -1,0 +1,5 @@
+# Never commit secrets or local noise
+.env
+*.env
+node_modules/
+*.log

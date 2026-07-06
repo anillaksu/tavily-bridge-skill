@@ -1,0 +1,118 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>query-web skill</title>
+</head>
+<body>
+<script>
+/*
+ * tavily-bridge-skill / scripts/index.html
+ * AI Edge Gallery JS skill entry point.
+ *
+ * The app invokes window['ai_edge_gallery_get_result'](data, secret):
+ *   - data   : stringified JSON produced by the model ({ query, search_depth?, include_answer? })
+ *   - secret : the Tavily API key entered via the require-secret dialog (may be empty)
+ * It MUST return a stringified JSON object: { result: ... } on success, { error: "…" } on failure.
+ *
+ * Strategy: try Tavily directly first; if that call fails (network filter / CORS),
+ * fall back to the desktop bridge (bridge-server.js) reached over Tailscale.
+ * It never throws and always returns a deterministic string so the model cannot loop.
+ */
+(function () {
+  'use strict';
+
+  var PRIMARY_ENDPOINT = 'https://api.tavily.com/search';
+  // Desktop bridge (bridge-server.js) over Tailscale. Change if your desktop IP differs.
+  var BRIDGE_ENDPOINT  = 'http://100.105.12.22:5000/search';
+  var REQUEST_TIMEOUT_MS = 15000;
+  var MAX_RESULTS = 5;
+
+  function successString(data) {
+    var raw = (data && Array.isArray(data.results)) ? data.results : [];
+    var results = raw.slice(0, MAX_RESULTS).map(function (r) {
+      return {
+        title: (r && typeof r.title === 'string') ? r.title : '',
+        url: (r && typeof r.url === 'string') ? r.url : '',
+        content: (r && typeof r.content === 'string') ? r.content : ''
+      };
+    });
+    return JSON.stringify({
+      result: {
+        answer: (data && typeof data.answer === 'string') ? data.answer : '',
+        results: results
+      }
+    });
+  }
+
+  function errorString(message) {
+    return JSON.stringify({ error: 'Web search is currently unavailable. ' + message });
+  }
+
+  function postJson(url, headers, bodyObj) {
+    var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS) : null;
+    var opts = { method: 'POST', headers: headers, body: JSON.stringify(bodyObj) };
+    if (controller) { opts.signal = controller.signal; }
+
+    return fetch(url, opts).then(function (res) {
+      return res.text().then(function (text) {
+        if (timer) { clearTimeout(timer); }
+        var json = null;
+        try { json = text ? JSON.parse(text) : {}; } catch (e) { json = null; }
+        if (!res.ok || json === null) { throw new Error('HTTP ' + res.status); }
+        return json;
+      });
+    }, function (err) {
+      if (timer) { clearTimeout(timer); }
+      throw err;
+    });
+  }
+
+  window['ai_edge_gallery_get_result'] = async function (data, secret) {
+    // Parse model input
+    var payload = {};
+    try { payload = JSON.parse(data); } catch (e) { payload = {}; }
+
+    var query = (payload && typeof payload.query === 'string') ? payload.query.trim() : '';
+    if (!query) { return errorString('The "query" field is required.'); }
+
+    var depth = (payload.search_depth === 'advanced') ? 'advanced' : 'basic';
+    var includeAnswer = (payload.include_answer !== false);
+    var apiKey = (typeof secret === 'string' && secret) ? secret : '';
+
+    var body = { query: query, search_depth: depth, include_answer: includeAnswer, max_results: MAX_RESULTS };
+
+    // 1) Direct Tavily call (works if the WebView permits the cross-origin request).
+    if (apiKey) {
+      try {
+        var direct = await postJson(
+          PRIMARY_ENDPOINT,
+          { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+          body
+        );
+        return successString(direct);
+      } catch (e1) { /* fall through to the desktop bridge */ }
+    }
+
+    // 2) Fallback: desktop bridge (permissive CORS + its own API key).
+    try {
+      var bridgeBody = apiKey ? Object.assign({ api_key: apiKey }, body) : body;
+      var viaBridge = await postJson(
+        BRIDGE_ENDPOINT,
+        { 'Content-Type': 'application/json' },
+        bridgeBody
+      );
+      // The bridge returns { status, answer, results, ... }; treat any answer/results as success.
+      if (viaBridge && (viaBridge.status === 'success' || viaBridge.answer || (Array.isArray(viaBridge.results) && viaBridge.results.length))) {
+        return successString({ answer: viaBridge.answer, results: viaBridge.results });
+      }
+      return errorString((viaBridge && viaBridge.answer) ? viaBridge.answer : 'The bridge returned no usable data.');
+    } catch (e2) {
+      return errorString('Could not reach Tavily directly or the local bridge (' + (e2 && e2.message ? e2.message : 'network error') + ').');
+    }
+  };
+})();
+</script>
+</body>
+</html>
